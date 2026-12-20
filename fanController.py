@@ -40,8 +40,6 @@ FAN_START_DEMAND = 10.0
 CONTROL_LOOP_PERIOD = 1.0  # In seconds
 GUI_POLL_PERIOD_MS = 100   # How often the GUI drains updates from the control loop
 CHART_POINTS = 60          # Seconds of history shown on the chart
-CHART_REDRAW_PERIOD = 5.0  # Seconds between chart redraws (every sample is still plotted)
-last_chart_draw = float('-inf')  # monotonic() time of the last chart redraw (GUI thread only)
 
 # Default PID arguments...actual values are retrieved from the ini file
 KP_DEFAULT = 10.0
@@ -101,6 +99,39 @@ class HardwarePwmFan:
         # Stop PWM and release the pin as an input (the same state gpiozero's close() leaves it in)
         self._pi.hardware_PWM(self._pin, 0, 0)
         self._pi.set_mode(self._pin, pigpio.INPUT)
+
+
+class BlittedChart:
+    """Redraws only the changing artists of a matplotlib chart, over a cached background.
+
+    A full redraw of this chart costs ~250 ms of CPU on a Pi 4; blitting the lines costs ~30 ms.
+    The artists are marked animated so full draws leave them out; every full draw (first show,
+    resize) fires draw_event, where the static background (axes, grid, labels) is re-captured."""
+
+    def __init__(self, canvas, ax, artists):
+        self._canvas = canvas
+        self._ax = ax
+        self._artists = artists
+        self._background = None
+        for artist in artists:
+            artist.set_animated(True)
+        canvas.mpl_connect('draw_event', self._on_draw)
+
+    def _on_draw(self, event):
+        self._background = self._canvas.copy_from_bbox(self._ax.bbox)
+        self._draw_artists()
+
+    def _draw_artists(self):
+        for artist in self._artists:
+            self._ax.draw_artist(artist)
+        self._canvas.blit(self._ax.bbox)
+
+    def update(self):
+        if self._background is None:
+            self._canvas.draw()  # fires draw_event, which captures the background and draws the artists
+        else:
+            self._canvas.restore_region(self._background)
+            self._draw_artists()
 
 
 def ControlLoop(kp: float, ki: float, kd: float):
@@ -194,9 +225,7 @@ def ApplyFanMinimum(demand: float, running: bool) -> tuple:
 
 def PollGuiQueue():
     """Runs on the GUI thread: apply all pending updates from the control loop.
-    Labels update every sample; the chart (a full matplotlib redraw costs ~250 ms of CPU
-    on a Pi 4) is redrawn only every CHART_REDRAW_PERIOD seconds."""
-    global last_chart_draw
+    Labels and chart both update every sample; the chart is blitted (see BlittedChart)."""
     redraw = False
     try:
         while True:
@@ -215,12 +244,11 @@ def PollGuiQueue():
     except queue.Empty:
         pass
 
-    if redraw and monotonic() - last_chart_draw >= CHART_REDRAW_PERIOD:
-        last_chart_draw = monotonic()
+    if redraw:
         x_vals = range(-len(temps) + 1, 1)  # "seconds ago"
         line_temp.set_data(x_vals, temps)
         line_duty.set_data(x_vals, duties)
-        canvas.draw_idle()
+        chart.update()
 
     root.after(GUI_POLL_PERIOD_MS, PollGuiQueue)
 
@@ -312,7 +340,7 @@ if __name__ == "__main__":
         # Chart setup
         chart_fig = Figure(figsize=(4, 2.5))
         chart_ax = chart_fig.add_subplot()
-        chart_fig.subplots_adjust(left=0.15, right=0.95, top=0.9, bottom=0.2)
+        chart_fig.subplots_adjust(left=0.15, right=0.95, top=0.86, bottom=0.2)
         canvas = FigureCanvasTkAgg(chart_fig, master=frame)
         canvas.get_tk_widget().grid(row=5, column=0, columnspan=3)
 
@@ -326,8 +354,11 @@ if __name__ == "__main__":
         chart_ax.set_xlim(-(CHART_POINTS - 1), 0)
         chart_ax.set_xlabel('Seconds Ago')
         chart_ax.set_ylabel('Value')
-        chart_ax.legend()
+        # Legend sits in one row above the plot area so the lines never cover it; that keeps it
+        # static (part of the cached background), since re-rendering its text costs ~50 ms per update
+        chart_ax.legend(loc='lower center', bbox_to_anchor=(0.5, 1.0), ncol=2, frameon=False)
         chart_ax.grid(True)
+        chart = BlittedChart(canvas, chart_ax, [line_temp, line_duty])
 
         # Create the Setpoint label and Up/Down buttons
         setpoint_frame = tk.Frame(master=frame)
