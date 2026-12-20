@@ -61,6 +61,7 @@ Key design decisions:
 - **`differential_on_measurement=True`** — derivative is computed on the temperature reading rather than the error, preventing a sudden output spike ("derivative kick") when the setpoint is changed via the up/down buttons.
 - **`sample_time=None`** — the loop paces itself; with `sample_time=1.0` simple_pid silently returns its previous output whenever loop jitter makes `dt` slightly under 1 s.
 - **Asymmetric slew rate** — spin-down is capped at `SPIN_DOWN_SLEW_RATE = 5.0`% per second so the fan eases to lower speeds gradually. Spin-up is unrestricted for thermal safety.
+- **Fan minimum duty** — `ApplyFanMinimum()` maps PID demand to the applied duty: the fan is either off (0%) or at least `FAN_MIN_DUTY_CYCLE = 20`% (Noctua NF-A4x10 5V PWM's rated minimum, 1200 rpm @ 20%), so it never runs in the stall-prone low range. Hysteresis: it switches on when demand reaches `FAN_START_DEMAND = 10`% and off only when demand falls to 0. The slew limiter acts on the PID demand (`previous_duty_cycle`), before the minimum is applied.
 - **Setpoint update guard** — `pid.setpoint` is only written when `desired_temperature` actually changes, not on every loop iteration.
 - **`output_limits = (0, 100)`** — clamps duty cycle and implicitly handles integral windup via `simple_pid`'s built-in clamping.
 

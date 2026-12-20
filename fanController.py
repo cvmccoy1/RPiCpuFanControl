@@ -30,6 +30,12 @@ DUTY_CYCLE_MAX = 100
 FAILSAFE_DUTY_CYCLE = DUTY_CYCLE_MAX  # Applied if the control loop hits an error
 SPIN_DOWN_SLEW_RATE = 5.0  # max % duty cycle decrease per second
 
+# Noctua NF-A4x10 5V PWM: rated minimum is 1200 rpm at 20% PWM, so never run it below that.
+# The fan may still be fully off (0%). Hysteresis keeps it from toggling between 0 and 20%:
+# it switches on once the PID demands FAN_START_DEMAND, and off only when demand reaches 0.
+FAN_MIN_DUTY_CYCLE = 20.0
+FAN_START_DEMAND = 10.0
+
 CONTROL_LOOP_PERIOD = 1.0  # In seconds
 GUI_POLL_PERIOD_MS = 100   # How often the GUI drains updates from the control loop
 CHART_POINTS = 60          # Seconds of history shown on the chart
@@ -83,7 +89,8 @@ def ControlLoop(kp: float, ki: float, kd: float):
                   differential_on_measurement=True)
         cpu = CPUTemperature()
 
-        previous_duty_cycle = DUTY_CYCLE_MIN
+        previous_duty_cycle = DUTY_CYCLE_MIN  # PID demand after slew limiting (before the fan minimum)
+        fan_running = False
         last_tach_pulses = tach_pulses
         last_tach_time = monotonic()
 
@@ -101,6 +108,7 @@ def ControlLoop(kp: float, ki: float, kd: float):
                 fan_duty_cycle = max(fan_duty_cycle,
                                      previous_duty_cycle - SPIN_DOWN_SLEW_RATE * CONTROL_LOOP_PERIOD)
             previous_duty_cycle = fan_duty_cycle
+            fan_duty_cycle, fan_running = ApplyFanMinimum(fan_duty_cycle, fan_running)
             fan_pwm.value = fan_duty_cycle / 100
 
             now = monotonic()
@@ -131,6 +139,16 @@ def ControlLoop(kp: float, ki: float, kd: float):
                 except Exception:
                     traceback.print_exc()
         print("Exiting the Control Loop")
+
+
+def ApplyFanMinimum(demand: float, running: bool) -> tuple:
+    """Map the PID's duty-cycle demand to what the fan actually gets so it never runs below
+    FAN_MIN_DUTY_CYCLE (where it could stall). Returns (duty_cycle, running)."""
+    if running:
+        running = demand > DUTY_CYCLE_MIN
+    else:
+        running = demand >= FAN_START_DEMAND
+    return (max(demand, FAN_MIN_DUTY_CYCLE) if running else DUTY_CYCLE_MIN), running
 
 
 def PollGuiQueue():
