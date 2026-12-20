@@ -1,20 +1,25 @@
 #!/usr/bin/python3
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-import matplotlib.pyplot as plt
-from collections import deque
-
+import configparser
+import os
+import queue
+import tempfile
 import threading
 import tkinter as tk
-from time import monotonic, sleep
+import traceback
+from collections import deque
+from time import monotonic
+
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure  # not pyplot: its hidden figure manager can keep mainloop alive
 
 from gpiozero import CPUTemperature, PWMOutputDevice, Button
 from gpiozero.pins.pigpio import PiGPIOFactory
 from simple_pid import PID
-import configparser
 
 TACH_PIN = 17
 FAN_PWM_PIN = 18
 FAN_PWM_FREQUENCY = 1000
+TACH_PULSES_PER_REVOLUTION = 2
 
 DESIRED_TEMPERATURE_DEFAULT = 35  # In celsius
 DESIRED_TEMPERATURE_MIN = 0
@@ -22,16 +27,21 @@ DESIRED_TEMPERATURE_MAX = 100
 
 DUTY_CYCLE_MIN = 0
 DUTY_CYCLE_MAX = 100
+FAILSAFE_DUTY_CYCLE = DUTY_CYCLE_MAX  # Applied if the control loop hits an error
 SPIN_DOWN_SLEW_RATE = 5.0  # max % duty cycle decrease per second
 
-PID_SAMPLE_TIME = 1.0  # In seconds 
+CONTROL_LOOP_PERIOD = 1.0  # In seconds
+GUI_POLL_PERIOD_MS = 100   # How often the GUI drains updates from the control loop
+CHART_POINTS = 60          # Seconds of history shown on the chart
 
-# Default PID arguments...actual values to be retrieved from the ini file
+# Default PID arguments...actual values are retrieved from the ini file
 KP_DEFAULT = 10.0
 KI_DEFAULT = 1.0
 KD_DEFAULT = 0.5
 
-CONFIGURATION_FILE = "/usr/local/projects/RPiCpuFanControl/config.ini"
+# config.ini lives next to this script (the install dir in production, the repo when developing)
+CONFIGURATION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.ini")
+CONFIG_SECTION = "configuration"
 config_parser = configparser.ConfigParser()
 
 degree_sign = "℃"
@@ -40,170 +50,223 @@ down_arrow = "▼"
 
 desired_temperature = DESIRED_TEMPERATURE_DEFAULT
 
-def ControlLoop():
+# The control loop never touches Tkinter/matplotlib directly; it posts messages here
+# and the GUI thread drains them (Tkinter is not thread-safe).
+gui_queue = queue.Queue()
+stop_event = threading.Event()
+
+
+def ControlLoop(kp: float, ki: float, kd: float):
     print("Starting the Control Loop")
-    factory = PiGPIOFactory()
-    tach = Button(TACH_PIN, pull_up=True, pin_factory=factory)
-    fan_pwm = PWMOutputDevice(FAN_PWM_PIN, frequency=FAN_PWM_FREQUENCY, pin_factory=factory)
+    tach = None
+    fan_pwm = None
+    try:
+        factory = PiGPIOFactory()
+        fan_pwm = PWMOutputDevice(FAN_PWM_PIN, frequency=FAN_PWM_FREQUENCY, pin_factory=factory)
+        tach = Button(TACH_PIN, pull_up=True, pin_factory=factory)
 
-    # Set up the PID object
-    kp = GetPidKValueFromConfigFile('p')
-    ki = GetPidKValueFromConfigFile('i')
-    kd = GetPidKValueFromConfigFile('d')
-    pid = PID(-kp, -ki, -kd, differential_on_measurement=True)  # use negative value sinces we want to have the reverse effect (i.e. cooling)
-    pid.setpoint = desired_temperature
-    pid.output_limits = (DUTY_CYCLE_MIN, DUTY_CYCLE_MAX)
-    pid.sample_time = PID_SAMPLE_TIME
-    # Set up the CPU Temperature object
-    cpu = CPUTemperature()
+        tach_pulses = 0
 
-    global tach_counter
-    tach_counter = 0
+        def _tach_pulse():
+            # Only this callback writes the counter; the loop just reads it, so no pulses are lost
+            nonlocal tach_pulses
+            tach_pulses += 1
 
-    def _tach_pulse():
-        global tach_counter
-        tach_counter += 1
+        tach.when_deactivated = _tach_pulse
 
-    tach.when_deactivated = _tach_pulse
+        # Reverse-acting PID (negative gains) since more fan means lower temperature.
+        # sample_time=None: the loop below does the pacing; simple_pid would otherwise skip
+        # updates whenever loop jitter makes dt a hair under the sample time.
+        last_setpoint = desired_temperature
+        pid = PID(-kp, -ki, -kd, setpoint=last_setpoint, sample_time=None,
+                  output_limits=(DUTY_CYCLE_MIN, DUTY_CYCLE_MAX),
+                  differential_on_measurement=True)
+        cpu = CPUTemperature()
 
-    last_setpoint = desired_temperature
-    previous_duty_cycle = DUTY_CYCLE_MIN
+        previous_duty_cycle = DUTY_CYCLE_MIN
+        last_tach_pulses = tach_pulses
+        last_tach_time = monotonic()
 
-    global is_running
-    while is_running:
-        begin_time = monotonic()
-        current_tach_counter = tach_counter
-        tach_counter = 0
+        while not stop_event.is_set():
+            begin_time = monotonic()
 
-        current_temperature = cpu.temperature
-        DisplayTemperature(current_temperature)
+            setpoint = desired_temperature
+            if setpoint != last_setpoint:
+                pid.setpoint = setpoint
+                last_setpoint = setpoint
 
-        if desired_temperature != last_setpoint:
-            pid.setpoint = desired_temperature
-            last_setpoint = desired_temperature
+            current_temperature = cpu.temperature
+            fan_duty_cycle = pid(current_temperature)
+            if fan_duty_cycle < previous_duty_cycle:
+                fan_duty_cycle = max(fan_duty_cycle,
+                                     previous_duty_cycle - SPIN_DOWN_SLEW_RATE * CONTROL_LOOP_PERIOD)
+            previous_duty_cycle = fan_duty_cycle
+            fan_pwm.value = fan_duty_cycle / 100
 
-        fan_duty_cycle = pid(current_temperature)
-        if fan_duty_cycle < previous_duty_cycle:
-            fan_duty_cycle = max(fan_duty_cycle, previous_duty_cycle - SPIN_DOWN_SLEW_RATE)
-        previous_duty_cycle = fan_duty_cycle
-        DisplayFanDutyCycle(fan_duty_cycle)
-        fan_pwm.value = fan_duty_cycle / 100
-        DisplayFanSpeed(current_tach_counter)
+            now = monotonic()
+            pulses = tach_pulses
+            elapsed = now - last_tach_time
+            rpm = (pulses - last_tach_pulses) / elapsed * 60 / TACH_PULSES_PER_REVOLUTION if elapsed > 0 else 0
+            last_tach_pulses, last_tach_time = pulses, now
 
-        # Update the chart data
-        times.append(0)  # zero = now
-        temps.append(current_temperature)
-        duties.append(fan_duty_cycle)
+            gui_queue.put(("sample", current_temperature, fan_duty_cycle, rpm))
 
-        # Update x values to show "seconds ago"
-        x_vals = list(range(-len(times)+1, 1))
+            stop_event.wait(max(0.0, CONTROL_LOOP_PERIOD - (monotonic() - begin_time)))
+    except Exception as e:
+        traceback.print_exc()
+        print(f"ERROR: control loop failed ({e!r}); fan set to {FAILSAFE_DUTY_CYCLE}%")
+        try:
+            if fan_pwm is not None:
+                fan_pwm.value = FAILSAFE_DUTY_CYCLE / 100
+        except Exception:
+            traceback.print_exc()
+        gui_queue.put(("error", f"Control error: {e} - fan forced to {FAILSAFE_DUTY_CYCLE}%"))
+        # Hold the fail-safe output until the app is closed
+        stop_event.wait()
+    finally:
+        for device in (tach, fan_pwm):
+            if device is not None:
+                try:
+                    device.close()
+                except Exception:
+                    traceback.print_exc()
+        print("Exiting the Control Loop")
 
+
+def PollGuiQueue():
+    """Runs on the GUI thread: apply all pending updates from the control loop."""
+    redraw = False
+    try:
+        while True:
+            message = gui_queue.get_nowait()
+            if message[0] == "sample":
+                _, temperature, duty_cycle, rpm = message
+                DisplayTemperature(temperature)
+                DisplayFanDutyCycle(duty_cycle)
+                DisplayFanSpeed(rpm)
+                temps.append(temperature)
+                duties.append(duty_cycle)
+                redraw = True
+            elif message[0] == "error":
+                lbl_status["text"] = message[1]
+                lbl_status.grid()
+    except queue.Empty:
+        pass
+
+    if redraw:
+        x_vals = range(-len(temps) + 1, 1)  # "seconds ago"
         line_temp.set_data(x_vals, temps)
         line_duty.set_data(x_vals, duties)
+        canvas.draw_idle()
 
-        chart_ax.set_xlim(min(x_vals), 0 if len(x_vals) > 1 else -1)
-        canvas_draw()
+    root.after(GUI_POLL_PERIOD_MS, PollGuiQueue)
 
-        sleep_time = PID_SAMPLE_TIME - (monotonic() - begin_time)
-        if (sleep_time > 0):
-            sleep(sleep_time)
 
-    tach.close()
-    fan_pwm.close()
-    print("Exiting the Control Loop")
-
-def DisplayTemperature(temperature:float):
+def DisplayTemperature(temperature: float):
     lbl_temperature["text"] = f'Temperature = {temperature:.0f}' + degree_sign
 
-def DisplayFanDutyCycle(duty_cycle:float):
+def DisplayFanDutyCycle(duty_cycle: float):
     lbl_duty_cycle["text"] = f'Duty Cycle = {duty_cycle:.0f}%'
 
-def DisplayFanSpeed(tach_counter):
-    lbl_rpm["text"] = f'Fan Speed = {tach_counter * 30:d} rpm'
+def DisplayFanSpeed(rpm: float):
+    lbl_rpm["text"] = f'Fan Speed = {rpm:.0f} rpm'
 
 def DisplaySetPoint(setpoint: int):
     lbl_setpoint["text"] = f'Set Point = {setpoint:.0f}' + degree_sign
 
-def UpArrowClickedEvent():
+def ChangeSetPoint(delta: int):
     global desired_temperature
-    if (desired_temperature < DESIRED_TEMPERATURE_MAX):
-        desired_temperature += 1
-        SetSetPointInConfigFile(desired_temperature)
+    new_setpoint = min(DESIRED_TEMPERATURE_MAX, max(DESIRED_TEMPERATURE_MIN, desired_temperature + delta))
+    if new_setpoint != desired_temperature:
+        desired_temperature = new_setpoint
+        config_parser.set(CONFIG_SECTION, 'set_point', str(new_setpoint))
+        try:
+            WriteConfigFile()
+        except Exception as e:
+            print(f'Warning: could not save set point: {e}')
     DisplaySetPoint(desired_temperature)
+
+def UpArrowClickedEvent():
+    ChangeSetPoint(+1)
 
 def DownArrowClickedEvent():
-    global desired_temperature
-    if (desired_temperature > DESIRED_TEMPERATURE_MIN):
-        desired_temperature -= 1
-        SetSetPointInConfigFile(desired_temperature)
-    DisplaySetPoint(desired_temperature)
+    ChangeSetPoint(-1)
 
-def GetSetPointFromConfigFile() -> int:
+
+def LoadConfigFile():
+    """Read config.ini once; a missing file or section falls back to the defaults."""
     config_parser.read(CONFIGURATION_FILE)
-    return config_parser.getint('configuration', 'set_point')
+    if not config_parser.has_section(CONFIG_SECTION):
+        config_parser.add_section(CONFIG_SECTION)
 
-def SetSetPointInConfigFile(setpoint:int):
-    config_parser.set('configuration', 'set_point', str(setpoint))
-    with open(CONFIGURATION_FILE, "w") as config_file:
-        config_parser.write(config_file)
+def WriteConfigFile():
+    """Write config.ini atomically (temp file + rename) so a crash can't leave it truncated.
+    Falls back to an in-place write if the directory isn't writable (only the file is)."""
+    directory = os.path.dirname(CONFIGURATION_FILE)
+    try:
+        fd, temp_path = tempfile.mkstemp(dir=directory, prefix='.config.', suffix='.tmp')
+    except PermissionError:
+        with open(CONFIGURATION_FILE, "w") as config_file:
+            config_parser.write(config_file)
+        return
+    try:
+        with os.fdopen(fd, "w") as config_file:
+            config_parser.write(config_file)
+        os.chmod(temp_path, 0o644)
+        os.replace(temp_path, CONFIGURATION_FILE)
+    except BaseException:
+        os.unlink(temp_path)
+        raise
 
-def GetPidKValueFromConfigFile(k_value:str) -> float:
-    config_parser.read(CONFIGURATION_FILE)
-    return config_parser.getfloat('configuration', 'k' + k_value)
-
-def GetGeometryFromConfigFile() -> str:
-    config_parser.read(CONFIGURATION_FILE)
-    return config_parser.get('configuration', 'window_geometry', fallback=None)
-
-def SaveGeometryToConfigFile(geometry: str):
-    config_parser.set('configuration', 'window_geometry', geometry)
-    with open(CONFIGURATION_FILE, "w") as config_file:
-        config_parser.write(config_file)
-
-def canvas_draw():
-    root.after(0, canvas.draw)
 
 if __name__ == "__main__":
+    controlLoopThread = None
     try:
+        LoadConfigFile()
+        desired_temperature = config_parser.getint(CONFIG_SECTION, 'set_point', fallback=DESIRED_TEMPERATURE_DEFAULT)
+        kp = config_parser.getfloat(CONFIG_SECTION, 'kp', fallback=KP_DEFAULT)
+        ki = config_parser.getfloat(CONFIG_SECTION, 'ki', fallback=KI_DEFAULT)
+        kd = config_parser.getfloat(CONFIG_SECTION, 'kd', fallback=KD_DEFAULT)
+
         # Create and Populate the Main Window
         root = tk.Tk()
         root.title('Fan Control')
-        root.geometry(GetGeometryFromConfigFile() or '420x380')
+        root.geometry(config_parser.get(CONFIG_SECTION, 'window_geometry', fallback=None) or '420x380')
 
         def on_close():
+            stop_event.set()
+            config_parser.set(CONFIG_SECTION, 'window_geometry', root.geometry())
             try:
-                SaveGeometryToConfigFile(root.geometry())
+                WriteConfigFile()
             except Exception as e:
                 print(f'Warning: could not save window geometry: {e}')
             root.destroy()
 
         root.protocol("WM_DELETE_WINDOW", on_close)
         frame = tk.Frame(root)
-        frame.grid(columnspan=3, rowspan=4, padx=7, pady=7)
+        frame.grid(padx=7, pady=7)
 
         # Chart setup
-        chart_fig, chart_ax = plt.subplots(figsize=(4, 2.5))
+        chart_fig = Figure(figsize=(4, 2.5))
+        chart_ax = chart_fig.add_subplot()
         chart_fig.subplots_adjust(left=0.15, right=0.95, top=0.9, bottom=0.2)
         canvas = FigureCanvasTkAgg(chart_fig, master=frame)
         canvas.get_tk_widget().grid(row=5, column=0, columnspan=3)
 
         # Rolling data window
-        max_points = 60  # last 60 seconds
-        times = deque(maxlen=max_points)
-        temps = deque(maxlen=max_points)
-        duties = deque(maxlen=max_points)
+        temps = deque(maxlen=CHART_POINTS)
+        duties = deque(maxlen=CHART_POINTS)
 
         line_temp, = chart_ax.plot([], [], label='CPU Temp (°C)', color='red')
         line_duty, = chart_ax.plot([], [], label='Fan Duty (%)', color='blue')
         chart_ax.set_ylim(0, 110)
-        chart_ax.set_xlim(0, max_points)
+        chart_ax.set_xlim(-(CHART_POINTS - 1), 0)
         chart_ax.set_xlabel('Seconds Ago')
         chart_ax.set_ylabel('Value')
         chart_ax.legend()
         chart_ax.grid(True)
 
         # Create the Setpoint label and Up/Down buttons
-        desired_temperature = GetSetPointFromConfigFile()
         setpoint_frame = tk.Frame(master=frame)
         setpoint_frame.grid(row=0, column=0, columnspan=3, sticky="w")
 
@@ -217,6 +280,11 @@ if __name__ == "__main__":
         btn_decrease = tk.Button(master=setpoint_frame, text=down_arrow, font=("Arial", 10), width=2, command=DownArrowClickedEvent)
         btn_decrease.pack(side="left")
 
+        # Error/status label (hidden unless the control loop reports a problem)
+        lbl_status = tk.Label(master=frame, font=("Arial 10 bold"), fg="red", wraplength=400, justify="left")
+        lbl_status.grid(row=1, column=0, columnspan=3, sticky="w")
+        lbl_status.grid_remove()
+
         # Create the Current Temperature label
         lbl_temperature = tk.Label(master=frame, font=("Arial 14 bold"))
         lbl_temperature.grid(row=2, column=0, columnspan=3, sticky="w", pady=(5,0))
@@ -229,21 +297,21 @@ if __name__ == "__main__":
         lbl_rpm = tk.Label(master=frame, font=("Arial 14 bold"))
         lbl_rpm.grid(row=4, column=0, columnspan=3, sticky="w")
 
-        # Start up the fan controller thread
-        is_running = True
-        controlLoopThread = threading.Thread(target=ControlLoop)
+        # Start up the fan controller thread and the GUI update poller
+        controlLoopThread = threading.Thread(target=ControlLoop, args=(kp, ki, kd))
         controlLoopThread.start()
+        root.after(GUI_POLL_PERIOD_MS, PollGuiQueue)
 
         # Start up the window's event loop...will not return until the window is closed
         root.mainloop()
         print('Exiting Mainloop')
     except KeyboardInterrupt:
         print('Interrupted')
-
-    # Stop the fan controller thread and wait for it to exit
-    is_running = False
-    if 'controlLoopThread' in dir():
-        print('Waiting for Control Loop to Exit')
-        controlLoopThread.join(2.0)
+    finally:
+        # Stop the fan controller thread and wait for it to exit
+        stop_event.set()
+        if controlLoopThread is not None:
+            print('Waiting for Control Loop to Exit')
+            controlLoopThread.join(2.0)
 
     print('Exiting Program')

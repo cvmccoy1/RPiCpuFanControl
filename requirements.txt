@@ -1,0 +1,4 @@
+matplotlib
+simple-pid
+gpiozero
+pigpio

@@ -8,7 +8,7 @@ A Raspberry Pi CPU fan controller with a real-time GUI. It reads the CPU tempera
 
 Two threads run concurrently:
 
-- **Control loop** — runs every second, reads CPU temperature via `gpiozero`, computes a new duty cycle using a PID controller, applies a slew rate limit, writes the PWM signal to GPIO 18, and counts tachometer pulses on GPIO 17 to calculate RPM.
+- **Control loop** — runs every second, reads CPU temperature via `gpiozero`, computes a new duty cycle using a PID controller, applies a slew rate limit, writes the PWM signal to GPIO 18, and counts tachometer pulses on GPIO 17 to calculate RPM. Results are passed to the GUI through a queue (Tkinter isn't thread-safe). If the loop hits an error, the fan is forced to 100% and the error is shown in the window.
 - **GUI** — Tkinter window showing current temperature, duty cycle %, RPM, and a live Matplotlib chart. Up/Down buttons let you adjust the target setpoint, which is saved to `config.ini` immediately. Window position is saved on close and restored on the next startup.
 
 The PID is a reverse-acting controller — gains are negated so that temperature above the setpoint increases fan speed. Derivative is computed on the measurement rather than the error to avoid output spikes when the setpoint changes. Spin-down is rate-limited to 5%/sec for smooth fan transitions; spin-up is unrestricted for thermal safety.
@@ -25,7 +25,7 @@ PWM frequency: 1 kHz
 ## Dependencies
 
 ```bash
-pip3 install matplotlib simple-pid gpiozero
+pip3 install -r requirements.txt
 ```
 
 `pigpiod` is required as the GPIO backend (supports kernel 6.x, unlike `RPi.GPIO`):
@@ -38,11 +38,11 @@ sudo systemctl start pigpiod
 
 ## Configuration
 
-`config.ini` (read from `/usr/local/projects/RPiCpuFanControl/config.ini` at runtime):
+`config.ini` (read from the same directory as `fanController.py`; missing keys fall back to built-in defaults):
 
 ```ini
 [configuration]
-set_point = 44   # target CPU temperature in °C
+set_point = 48   # target CPU temperature in °C
 kp = 5.0
 ki = 0.5
 kd = 0.5
@@ -60,10 +60,8 @@ cd RPiCpuFanControl
 
 # Copy application files
 sudo mkdir -p /usr/local/projects/RPiCpuFanControl
-sudo chmod 777 /usr/local/projects/
-sudo cp ./*.py /usr/local/projects/RPiCpuFanControl/
-sudo cp ./config.ini /usr/local/projects/RPiCpuFanControl/
-sudo chown pi:pi /usr/local/projects/RPiCpuFanControl/config.ini
+sudo cp ./fanController.py ./config.ini /usr/local/projects/RPiCpuFanControl/
+sudo chown -R pi:pi /usr/local/projects/RPiCpuFanControl
 
 # Desktop icon
 sudo cp ./images/fan*.png /usr/share/pixmaps/

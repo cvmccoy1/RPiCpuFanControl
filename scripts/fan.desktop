@@ -5,6 +5,5 @@ GenericName=Fan Controller
 Exec=python3 /usr/local/projects/RPiCpuFanControl/fanController.py
 Icon=/usr/share/pixmaps/fan64.png
 Type=Application
-Encoding=UTF-8
 Terminal=false
-Categories=None;
+Categories=System;
