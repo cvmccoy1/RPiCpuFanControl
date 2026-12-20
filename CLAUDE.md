@@ -37,7 +37,7 @@ The app runs two concurrent threads:
 **Tach:** the pulse counter is only ever written by the GPIO callback; the loop computes RPM from the count delta over the measured elapsed time (`TACH_PULSES_PER_REVOLUTION = 2`).
 
 GPIO pin assignments (defined as module-level constants in `fanController.py`):
-- `FAN_PWM_PIN = 18` — PWM output to fan (1 kHz)
+- `FAN_PWM_PIN = 18` — PWM output to fan at `FAN_PWM_FREQUENCY = 25000` Hz. Uses the `HardwarePwmFan` wrapper (pigpio `hardware_PWM`), not gpiozero's `PWMOutputDevice`: gpiozero uses pigpio software PWM, which maxes out at 8 kHz and silently rounds other frequencies. GPIO 18 must stay a hardware-PWM pin (12, 13, 18, 19), and pigpiod must keep its default PCM clock (no `-t 0`).
 - `TACH_PIN = 17` — Tachometer pulse input
 
 ## Configuration

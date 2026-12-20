@@ -12,13 +12,14 @@ from time import monotonic
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure  # not pyplot: its hidden figure manager can keep mainloop alive
 
-from gpiozero import CPUTemperature, PWMOutputDevice, Button
+import pigpio
+from gpiozero import CPUTemperature, Button
 from gpiozero.pins.pigpio import PiGPIOFactory
 from simple_pid import PID
 
 TACH_PIN = 17
 FAN_PWM_PIN = 18
-FAN_PWM_FREQUENCY = 1000
+FAN_PWM_FREQUENCY = 25000  # Intel 4-wire fan spec / Noctua: 25 kHz (needs hardware PWM, see HardwarePwmFan)
 TACH_PULSES_PER_REVOLUTION = 2
 
 DESIRED_TEMPERATURE_DEFAULT = 35  # In celsius
@@ -62,13 +63,51 @@ gui_queue = queue.Queue()
 stop_event = threading.Event()
 
 
+class HardwarePwmFan:
+    """Fan PWM output on a hardware-PWM GPIO (12, 13, 18 or 19) via pigpio.
+
+    gpiozero's PWMOutputDevice uses pigpio's DMA-timed software PWM, which tops out at 8 kHz
+    (default 5 us sample rate) and silently rounds other frequencies to the nearest supported
+    one. The hardware PWM peripheral can produce the 25 kHz that 4-wire fans expect.
+    Same interface as PWMOutputDevice for our purposes: .value (0.0-1.0) and .close()."""
+
+    HARDWARE_PWM_RANGE = 1_000_000  # pigpio hardware_PWM duty cycle is in millionths
+
+    def __init__(self, connection: pigpio.pi, pin: int, frequency: int):
+        self._pi = connection
+        self._pin = pin
+        self._frequency = frequency
+        self._value = 0.0
+        self.value = 0.0
+        actual = self._pi.get_PWM_frequency(pin)
+        if actual != frequency:
+            print(f"Warning: requested {frequency} Hz PWM on GPIO {pin}, got {actual} Hz")
+
+    @property
+    def value(self) -> float:
+        return self._value
+
+    @value.setter
+    def value(self, value: float):
+        value = min(1.0, max(0.0, value))
+        status = self._pi.hardware_PWM(self._pin, self._frequency, int(round(value * self.HARDWARE_PWM_RANGE)))
+        if status != 0:
+            raise RuntimeError(f"hardware_PWM failed on GPIO {self._pin}: {pigpio.error_text(status)}")
+        self._value = value
+
+    def close(self):
+        # Stop PWM and release the pin as an input (the same state gpiozero's close() leaves it in)
+        self._pi.hardware_PWM(self._pin, 0, 0)
+        self._pi.set_mode(self._pin, pigpio.INPUT)
+
+
 def ControlLoop(kp: float, ki: float, kd: float):
     print("Starting the Control Loop")
     tach = None
     fan_pwm = None
     try:
         factory = PiGPIOFactory()
-        fan_pwm = PWMOutputDevice(FAN_PWM_PIN, frequency=FAN_PWM_FREQUENCY, pin_factory=factory)
+        fan_pwm = HardwarePwmFan(factory.connection, FAN_PWM_PIN, FAN_PWM_FREQUENCY)
         tach = Button(TACH_PIN, pull_up=True, pin_factory=factory)
 
         tach_pulses = 0

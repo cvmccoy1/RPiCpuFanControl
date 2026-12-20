@@ -20,7 +20,9 @@ The PID is a reverse-acting controller — gains are negated so that temperature
 | Fan PWM out | 18        |
 | Tach input  | 17        |
 
-PWM frequency: 1 kHz
+PWM frequency: 25 kHz (hardware PWM on GPIO 18, per the Intel 4-wire fan spec)
+
+Fan: Noctua NF-A4x10 5V PWM (20% minimum duty while running = its rated 1200 rpm)
 
 ## Dependencies
 
