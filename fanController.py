@@ -40,6 +40,8 @@ FAN_START_DEMAND = 10.0
 CONTROL_LOOP_PERIOD = 1.0  # In seconds
 GUI_POLL_PERIOD_MS = 100   # How often the GUI drains updates from the control loop
 CHART_POINTS = 60          # Seconds of history shown on the chart
+CHART_REDRAW_PERIOD = 5.0  # Seconds between chart redraws (every sample is still plotted)
+last_chart_draw = float('-inf')  # monotonic() time of the last chart redraw (GUI thread only)
 
 # Default PID arguments...actual values are retrieved from the ini file
 KP_DEFAULT = 10.0
@@ -191,7 +193,10 @@ def ApplyFanMinimum(demand: float, running: bool) -> tuple:
 
 
 def PollGuiQueue():
-    """Runs on the GUI thread: apply all pending updates from the control loop."""
+    """Runs on the GUI thread: apply all pending updates from the control loop.
+    Labels update every sample; the chart (a full matplotlib redraw costs ~250 ms of CPU
+    on a Pi 4) is redrawn only every CHART_REDRAW_PERIOD seconds."""
+    global last_chart_draw
     redraw = False
     try:
         while True:
@@ -210,7 +215,8 @@ def PollGuiQueue():
     except queue.Empty:
         pass
 
-    if redraw:
+    if redraw and monotonic() - last_chart_draw >= CHART_REDRAW_PERIOD:
+        last_chart_draw = monotonic()
         x_vals = range(-len(temps) + 1, 1)  # "seconds ago"
         line_temp.set_data(x_vals, temps)
         line_duty.set_data(x_vals, duties)

@@ -30,7 +30,7 @@ The app runs two concurrent threads:
 - **Main thread** — Tkinter GUI: displays temperature, duty cycle %, and RPM labels; up/down buttons to adjust setpoint; Matplotlib chart embedded via `FigureCanvasTkAgg` (built from `matplotlib.figure.Figure`, not pyplot — pyplot's hidden figure manager keeps `mainloop()` from returning on close).
 - **Control loop thread** — 1-second loop: reads CPU temp, counts tach pulses, runs the PID controller (`simple_pid`), applies an asymmetric slew rate to the output, and writes the PWM duty cycle.
 
-**Thread safety:** Tkinter is not thread-safe, so the control loop never touches widgets or matplotlib objects. It puts `("sample", temp, duty, rpm)` / `("error", msg)` tuples on `gui_queue`; `PollGuiQueue()` drains it on the main thread every `GUI_POLL_PERIOD_MS`. Shutdown is signalled with `stop_event` (a `threading.Event`), which `on_close` sets before destroying the window.
+**Thread safety:** Tkinter is not thread-safe, so the control loop never touches widgets or matplotlib objects. It puts `("sample", temp, duty, rpm)` / `("error", msg)` tuples on `gui_queue`; `PollGuiQueue()` drains it on the main thread every `GUI_POLL_PERIOD_MS`. Shutdown is signalled with `stop_event` (a `threading.Event`), which `on_close` sets before destroying the window. Labels update every sample, but the chart is redrawn only every `CHART_REDRAW_PERIOD` (5 s) — a full matplotlib redraw costs ~250 ms of CPU on a Pi 4, and redrawing at 1 Hz kept the app at ~48% of a core (~15% now).
 
 **Fail-safe:** if anything in the control loop raises (GPIO setup, sensor read, pigpiod disconnect), the fan is forced to `FAILSAFE_DUTY_CYCLE` (100%), a red error label appears in the GUI, and the output is held until the app is closed.
 
