@@ -1,4 +1,6 @@
+# Reference list. On Raspberry Pi OS Trixie, pip can't install into the system Python (PEP 668):
+#   sudo apt-get install -y python3-matplotlib python3-libgpiod
+#   pip3 install --user --break-system-packages simple-pid
 matplotlib
 simple-pid
-gpiozero
-pigpio
+gpiod

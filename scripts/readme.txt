@@ -2,13 +2,15 @@ cd ~/git
 gh repo clone cvmccoy1/RPiCpuFanControl
 cd RPiCpuFanControl
 
-1) Install Python dependencies
-    pip3 install -r requirements.txt
+1) Install Python dependencies (Raspberry Pi OS Trixie)
+    sudo apt-get install -y python3-matplotlib python3-libgpiod
+    pip3 install --user --break-system-packages simple-pid
 
-2) Install and enable the pigpiod GPIO daemon (required for kernel 6.x)
-    sudo apt-get install -y pigpiod
-    sudo systemctl enable pigpiod
-    sudo systemctl start pigpiod
+2) Enable hardware PWM on GPIO 18 (25 kHz fan PWM)
+    Add this line to /boot/firmware/config.txt, then reboot:
+        dtoverlay=pwm,pin=18,func=2
+    The user running the app must be in the gpio group (pi is by default):
+        groups | grep gpio || sudo usermod -aG gpio $USER   (then log out and back in)
 
 3) Copy application files to install location
     sudo mkdir -p /usr/local/projects/RPiCpuFanControl

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-RPiCpuFanControl is a Raspberry Pi CPU fan controller with a Tkinter GUI. It reads CPU temperature via `gpiozero`, runs a PID control loop to vary fan speed via PWM on GPIO 18, and counts tachometer pulses on GPIO 17 to display RPM. A live Matplotlib chart shows the last 60 seconds of temperature and duty cycle.
+RPiCpuFanControl is a Raspberry Pi CPU fan controller with a Tkinter GUI. It reads CPU temperature from sysfs, runs a PID control loop to vary fan speed via kernel hardware PWM on GPIO 18, and counts tachometer pulses on GPIO 17 (libgpiod) to display RPM. A live Matplotlib chart shows the last 60 seconds of temperature and duty cycle.
 
 ## Running the Application
 
@@ -30,14 +30,14 @@ The app runs two concurrent threads:
 - **Main thread** — Tkinter GUI: displays temperature, duty cycle %, and RPM labels; up/down buttons to adjust setpoint; Matplotlib chart embedded via `FigureCanvasTkAgg` (built from `matplotlib.figure.Figure`, not pyplot — pyplot's hidden figure manager keeps `mainloop()` from returning on close).
 - **Control loop thread** — 1-second loop: reads CPU temp, counts tach pulses, runs the PID controller (`simple_pid`), applies an asymmetric slew rate to the output, and writes the PWM duty cycle.
 
-**Thread safety:** Tkinter is not thread-safe, so the control loop never touches widgets or matplotlib objects. It puts `("sample", temp, duty, rpm)` / `("error", msg)` tuples on `gui_queue`; `PollGuiQueue()` drains it on the main thread every `GUI_POLL_PERIOD_MS`. Shutdown is signalled with `stop_event` (a `threading.Event`), which `on_close` sets before destroying the window. Labels and chart both update every sample. The chart uses blitting (`BlittedChart`): the two lines are `animated`, so full draws render only the static parts (axes, grid, labels, legend), which are cached on `draw_event` (also fired on resize); each sample restores that background and redraws just the lines (~35 ms vs ~250 ms for a full redraw on a Pi 4; the app went from ~48% to ~6% of a core). The legend sits above the plot area (`bbox_to_anchor=(0.5, 1.0)`, hence `top=0.86`) so it's part of the static background — animating it would cost ~50 ms per update to re-render its text.
+**Thread safety:** Tkinter is not thread-safe, so the control loop never touches widgets or matplotlib objects. It puts `("sample", temp, duty, rpm)` / `("error", msg)` tuples on `gui_queue`; `PollGuiQueue()` drains it on the main thread every `GUI_POLL_PERIOD_MS`. Shutdown is signalled with `stop_event` (a `threading.Event`), which `on_close` sets before destroying the window. SIGTERM/SIGHUP (logout, `kill`) also call `on_close`: hardware PWM keeps its last value after the process dies, so an uncaught kill could leave the fan stopped. The handler runs because `PollGuiQueue` executes Python on the main thread every 100 ms. Labels and chart both update every sample. The chart uses blitting (`BlittedChart`): the two lines are `animated`, so full draws render only the static parts (axes, grid, labels, legend), which are cached on `draw_event` (also fired on resize); each sample restores that background and redraws just the lines (~35 ms vs ~250 ms for a full redraw on a Pi 4; the app went from ~48% to ~6% of a core, and to ~1.5% after the tach moved from gpiozero/lgpio to libgpiod). The legend sits above the plot area (`bbox_to_anchor=(0.5, 1.0)`, hence `top=0.86`) so it's part of the static background — animating it would cost ~50 ms per update to re-render its text.
 
-**Fail-safe:** if anything in the control loop raises (GPIO setup, sensor read, pigpiod disconnect), the fan is forced to `FAILSAFE_DUTY_CYCLE` (100%), a red error label appears in the GUI, and the output is held until the app is closed.
+**Fail-safe:** if anything in the control loop raises (PWM sysfs setup or write, GPIO request, sensor read), the fan is forced to `FAILSAFE_DUTY_CYCLE` (100%), a red error label appears in the GUI, and the output is held until the app is closed.
 
-**Tach:** the pulse counter is only ever written by the GPIO callback; the loop computes RPM from the count delta over the measured elapsed time (`TACH_PULSES_PER_REVOLUTION = 2`).
+**Tach:** `TachCounter` requests GPIO 17 through libgpiod (`python3-libgpiod`) with rising-edge detection and pull-up; the kernel queues edge events (buffer 1024, the kernel max) and the control loop drains and counts them once per period, computing RPM over the measured elapsed time (`TACH_PULSES_PER_REVOLUTION = 2`). No callback thread. gpiozero is not used: on Trixie it falls back to lgpio, whose alert thread polls (~2.6% of a core idle) and drops a `.lgd-nfy*` FIFO in the working directory. Measured ~5390 rpm at 100% (rated 5000 ±10%).
 
 GPIO pin assignments (defined as module-level constants in `fanController.py`):
-- `FAN_PWM_PIN = 18` — PWM output to fan at `FAN_PWM_FREQUENCY = 25000` Hz. Uses the `HardwarePwmFan` wrapper (pigpio `hardware_PWM`), not gpiozero's `PWMOutputDevice`: gpiozero uses pigpio software PWM, which maxes out at 8 kHz and silently rounds other frequencies. GPIO 18 must stay a hardware-PWM pin (12, 13, 18, 19), and pigpiod must keep its default PCM clock (no `-t 0`).
+- `FAN_PWM_PIN = 18` — PWM output to fan at `FAN_PWM_FREQUENCY = 25000` Hz. Uses the `HardwarePwmFan` wrapper over the kernel PWM sysfs interface (`/sys/class/pwm/pwmchip0/pwm0`), which needs `dtoverlay=pwm,pin=18,func=2` in `/boot/firmware/config.txt` and the user in the `gpio` group. Software PWM can't reach 25 kHz. The pin is chosen by the overlay, not by `FAN_PWM_PIN`; chip/channel numbers are for a Pi 4 (a Pi 5 uses a different pwmchip/channel). `close()` leaves the fan at `FAILSAFE_DUTY_CYCLE`; the output is off from boot until the app first starts.
 - `TACH_PIN = 17` — Tachometer pulse input
 
 ## Configuration
@@ -68,18 +68,17 @@ Key design decisions:
 ## Dependencies
 
 ```bash
-pip3 install -r requirements.txt   # matplotlib, simple-pid, gpiozero, pigpio
-sudo apt-get install -y pigpiod
-sudo systemctl enable pigpiod && sudo systemctl start pigpiod
+sudo apt-get install -y python3-matplotlib python3-libgpiod
+pip3 install --user --break-system-packages simple-pid   # not packaged in apt
 ```
-`tkinter` and `configparser` are standard library.
+`tkinter` and `configparser` are standard library. Plain `pip3 install -r requirements.txt` fails on Trixie (PEP 668 externally-managed environment), so `requirements.txt` is a reference list.
 
-`pigpiod` is the GPIO backend used by `gpiozero` (via `PiGPIOFactory`). `RPi.GPIO` is not used — it breaks on kernel 6.x because `/proc/cpuinfo` no longer includes the `Hardware` field it requires for Pi detection.
+Raspberry Pi OS Trixie has no `pigpiod`, so pigpio is not used. `RPi.GPIO` is not used either — it breaks on kernel 6.x because `/proc/cpuinfo` no longer includes the `Hardware` field it requires for Pi detection.
 
 ## Key Files
 
 - `fanController.py` — entire application (GUI + control loop)
 - `config.ini` — runtime configuration (PID gains, setpoint, window geometry)
-- `requirements.txt` — Python dependencies
+- `requirements.txt` — Python dependencies (reference; install via apt/pip as above)
 - `scripts/fan.desktop` — desktop shortcut / autostart entry
 - `scripts/readme.txt` — installation guide

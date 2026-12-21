@@ -2,6 +2,7 @@
 import configparser
 import os
 import queue
+import signal
 import tempfile
 import threading
 import tkinter as tk
@@ -12,13 +13,16 @@ from time import monotonic, sleep
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure  # not pyplot: its hidden figure manager can keep mainloop alive
 
-from gpiozero import CPUTemperature, Button
+import gpiod
+from gpiod.line import Bias, Edge
 from simple_pid import PID
 
+GPIO_CHIP = "/dev/gpiochip0"
 TACH_PIN = 17
 FAN_PWM_PIN = 18
 FAN_PWM_FREQUENCY = 25000  # Intel 4-wire fan spec / Noctua: 25 kHz (needs hardware PWM, see HardwarePwmFan)
 TACH_PULSES_PER_REVOLUTION = 2
+CPU_TEMPERATURE_FILE = "/sys/class/thermal/thermal_zone0/temp"  # millidegrees Celsius
 
 DESIRED_TEMPERATURE_DEFAULT = 35  # In celsius
 DESIRED_TEMPERATURE_MIN = 0
@@ -115,6 +119,38 @@ class HardwarePwmFan:
         self.value = FAILSAFE_DUTY_CYCLE / 100
 
 
+class TachCounter:
+    """Counts fan tachometer pulses on TACH_PIN with libgpiod.
+
+    The kernel timestamps and queues each rising edge, so no callback thread is needed (lgpio's
+    alert thread, used by gpiozero on Trixie, polls and costs ~2.6% of a core even with no edges).
+    The control loop calls read() once per period to drain the queue. 1024 events is the kernel's
+    maximum buffer: enough for over 30000 rpm at 2 pulses/rev and a 1 s read interval."""
+
+    EVENT_BUFFER_SIZE = 1024
+
+    def __init__(self, pin: int):
+        self._request = gpiod.request_lines(
+            GPIO_CHIP, consumer="fanController",
+            config={pin: gpiod.LineSettings(edge_detection=Edge.RISING, bias=Bias.PULL_UP)},
+            event_buffer_size=self.EVENT_BUFFER_SIZE)
+
+    def read(self) -> int:
+        """Returns the number of pulses since the previous call."""
+        pulses = 0
+        while self._request.wait_edge_events(0):
+            pulses += len(self._request.read_edge_events())
+        return pulses
+
+    def close(self):
+        self._request.release()
+
+
+def ReadCpuTemperature() -> float:
+    with open(CPU_TEMPERATURE_FILE) as f:
+        return int(f.read()) / 1000
+
+
 class BlittedChart:
     """Redraws only the changing artists of a matplotlib chart, over a cached background.
 
@@ -154,16 +190,7 @@ def ControlLoop(kp: float, ki: float, kd: float):
     fan_pwm = None
     try:
         fan_pwm = HardwarePwmFan(FAN_PWM_FREQUENCY)  # GPIO 18 (FAN_PWM_PIN), set by the dtoverlay
-        tach = Button(TACH_PIN, pull_up=True)
-
-        tach_pulses = 0
-
-        def _tach_pulse():
-            # Only this callback writes the counter; the loop just reads it, so no pulses are lost
-            nonlocal tach_pulses
-            tach_pulses += 1
-
-        tach.when_deactivated = _tach_pulse
+        tach = TachCounter(TACH_PIN)
 
         # Reverse-acting PID (negative gains) since more fan means lower temperature.
         # sample_time=None: the loop below does the pacing; simple_pid would otherwise skip
@@ -172,11 +199,9 @@ def ControlLoop(kp: float, ki: float, kd: float):
         pid = PID(-kp, -ki, -kd, setpoint=last_setpoint, sample_time=None,
                   output_limits=(DUTY_CYCLE_MIN, DUTY_CYCLE_MAX),
                   differential_on_measurement=True)
-        cpu = CPUTemperature()
-
         previous_duty_cycle = DUTY_CYCLE_MIN  # PID demand after slew limiting (before the fan minimum)
         fan_running = False
-        last_tach_pulses = tach_pulses
+        tach.read()  # discard anything counted before the loop starts
         last_tach_time = monotonic()
 
         while not stop_event.is_set():
@@ -187,7 +212,7 @@ def ControlLoop(kp: float, ki: float, kd: float):
                 pid.setpoint = setpoint
                 last_setpoint = setpoint
 
-            current_temperature = cpu.temperature
+            current_temperature = ReadCpuTemperature()
             fan_duty_cycle = pid(current_temperature)
             if fan_duty_cycle < previous_duty_cycle:
                 fan_duty_cycle = max(fan_duty_cycle,
@@ -197,10 +222,10 @@ def ControlLoop(kp: float, ki: float, kd: float):
             fan_pwm.value = fan_duty_cycle / 100
 
             now = monotonic()
-            pulses = tach_pulses
+            pulses = tach.read()
             elapsed = now - last_tach_time
-            rpm = (pulses - last_tach_pulses) / elapsed * 60 / TACH_PULSES_PER_REVOLUTION if elapsed > 0 else 0
-            last_tach_pulses, last_tach_time = pulses, now
+            rpm = pulses / elapsed * 60 / TACH_PULSES_PER_REVOLUTION if elapsed > 0 else 0
+            last_tach_time = now
 
             gui_queue.put(("sample", current_temperature, fan_duty_cycle, rpm))
 
@@ -338,6 +363,8 @@ if __name__ == "__main__":
         root.geometry(config_parser.get(CONFIG_SECTION, 'window_geometry', fallback=None) or '420x380')
 
         def on_close():
+            if stop_event.is_set():
+                return  # already closing (e.g. a signal arrived during the window close)
             stop_event.set()
             config_parser.set(CONFIG_SECTION, 'window_geometry', root.geometry())
             try:
@@ -347,6 +374,12 @@ if __name__ == "__main__":
             root.destroy()
 
         root.protocol("WM_DELETE_WINDOW", on_close)
+        # Logout/kill send SIGTERM/SIGHUP, which would otherwise end the process without cleanup,
+        # leaving the hardware PWM at its last value (possibly 0%). Close normally instead so the
+        # fan is left at FAILSAFE_DUTY_CYCLE. Python runs the handler on the main thread the next
+        # time it executes bytecode, which PollGuiQueue guarantees every GUI_POLL_PERIOD_MS.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda signum, frame: on_close())
         frame = tk.Frame(root)
         frame.grid(padx=7, pady=7)
 
