@@ -7,14 +7,12 @@ import threading
 import tkinter as tk
 import traceback
 from collections import deque
-from time import monotonic
+from time import monotonic, sleep
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure  # not pyplot: its hidden figure manager can keep mainloop alive
 
-import pigpio
 from gpiozero import CPUTemperature, Button
-from gpiozero.pins.pigpio import PiGPIOFactory
 from simple_pid import PID
 
 TACH_PIN = 17
@@ -64,24 +62,43 @@ stop_event = threading.Event()
 
 
 class HardwarePwmFan:
-    """Fan PWM output on a hardware-PWM GPIO (12, 13, 18 or 19) via pigpio.
+    """Fan PWM output on GPIO 18 via the kernel's hardware PWM driver (sysfs).
 
-    gpiozero's PWMOutputDevice uses pigpio's DMA-timed software PWM, which tops out at 8 kHz
-    (default 5 us sample rate) and silently rounds other frequencies to the nearest supported
-    one. The hardware PWM peripheral can produce the 25 kHz that 4-wire fans expect.
-    Same interface as PWMOutputDevice for our purposes: .value (0.0-1.0) and .close()."""
+    Needs `dtoverlay=pwm,pin=18,func=2` in /boot/firmware/config.txt, which routes PWM0
+    channel 0 to GPIO 18; on a Pi 4 it appears as /sys/class/pwm/pwmchip0/pwm0.
+    Software PWM can't reach the 25 kHz that 4-wire fans expect; the hardware PWM peripheral can.
+    (pigpio's hardware_PWM did this before, but Raspberry Pi OS Trixie has no pigpio daemon.)
+    Same interface as PWMOutputDevice for our purposes: .value (0.0-1.0) and .close().
 
-    HARDWARE_PWM_RANGE = 1_000_000  # pigpio hardware_PWM duty cycle is in millionths
+    close() leaves the fan running at FAILSAFE_DUTY_CYCLE, so the Pi keeps cooling after this
+    program exits. (Before the program first starts after a boot, the PWM output is off.)"""
 
-    def __init__(self, connection: pigpio.pi, pin: int, frequency: int):
-        self._pi = connection
-        self._pin = pin
-        self._frequency = frequency
+    UDEV_WAIT_SECONDS = 2.0  # udev grants the gpio group write access shortly after export
+
+    def __init__(self, frequency: int, chip: int = 0, channel: int = 0):
+        self._chip_dir = f"/sys/class/pwm/pwmchip{chip}"
+        self._dir = f"{self._chip_dir}/pwm{channel}"
         self._value = 0.0
+        if not os.path.isdir(self._chip_dir):
+            raise RuntimeError(f"{self._chip_dir} not found: is 'dtoverlay=pwm,pin=18,func=2' "
+                               "in /boot/firmware/config.txt (and has the Pi been rebooted)?")
+        if not os.path.isdir(self._dir):
+            self._write(f"{self._chip_dir}/export", channel)
+        deadline = monotonic() + self.UDEV_WAIT_SECONDS
+        while not os.access(f"{self._dir}/period", os.W_OK):
+            if monotonic() > deadline:
+                raise PermissionError(f"cannot write {self._dir}/period: is this user in the gpio group?")
+            sleep(0.05)
+        self._period_ns = int(round(1_000_000_000 / frequency))
+        self._write(f"{self._dir}/duty_cycle", 0)  # the duty cycle may never exceed the period
+        self._write(f"{self._dir}/period", self._period_ns)
         self.value = 0.0
-        actual = self._pi.get_PWM_frequency(pin)
-        if actual != frequency:
-            print(f"Warning: requested {frequency} Hz PWM on GPIO {pin}, got {actual} Hz")
+        self._write(f"{self._dir}/enable", 1)
+
+    @staticmethod
+    def _write(path: str, value):
+        with open(path, "w") as f:
+            f.write(str(value))
 
     @property
     def value(self) -> float:
@@ -90,15 +107,12 @@ class HardwarePwmFan:
     @value.setter
     def value(self, value: float):
         value = min(1.0, max(0.0, value))
-        status = self._pi.hardware_PWM(self._pin, self._frequency, int(round(value * self.HARDWARE_PWM_RANGE)))
-        if status != 0:
-            raise RuntimeError(f"hardware_PWM failed on GPIO {self._pin}: {pigpio.error_text(status)}")
+        self._write(f"{self._dir}/duty_cycle", int(round(value * self._period_ns)))
         self._value = value
 
     def close(self):
-        # Stop PWM and release the pin as an input (the same state gpiozero's close() leaves it in)
-        self._pi.hardware_PWM(self._pin, 0, 0)
-        self._pi.set_mode(self._pin, pigpio.INPUT)
+        # Fail safe: leave the fan running at full speed rather than off
+        self.value = FAILSAFE_DUTY_CYCLE / 100
 
 
 class BlittedChart:
@@ -139,9 +153,8 @@ def ControlLoop(kp: float, ki: float, kd: float):
     tach = None
     fan_pwm = None
     try:
-        factory = PiGPIOFactory()
-        fan_pwm = HardwarePwmFan(factory.connection, FAN_PWM_PIN, FAN_PWM_FREQUENCY)
-        tach = Button(TACH_PIN, pull_up=True, pin_factory=factory)
+        fan_pwm = HardwarePwmFan(FAN_PWM_FREQUENCY)  # GPIO 18 (FAN_PWM_PIN), set by the dtoverlay
+        tach = Button(TACH_PIN, pull_up=True)
 
         tach_pulses = 0
 
